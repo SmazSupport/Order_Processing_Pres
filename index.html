@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Nightly Order Processing — How It Works</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  html, body { height: 100%; }
+  body {
+    background: radial-gradient(circle at 20% 0%, #1e293b 0%, #0f172a 60%, #020617 100%);
+    color: #e2e8f0;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  .slide {
+    position: absolute;
+    inset: 0;
+    padding: 3rem 4rem 5rem 4rem;
+    display: flex;
+    flex-direction: column;
+    opacity: 0;
+    transform: translateX(40px);
+    transition: opacity .35s ease, transform .35s ease;
+    pointer-events: none;
+  }
+  .slide.active {
+    opacity: 1;
+    transform: translateX(0);
+    pointer-events: auto;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: .4rem;
+    padding: .25rem .65rem;
+    border-radius: 9999px;
+    font-size: .75rem;
+    font-weight: 600;
+    letter-spacing: .03em;
+    text-transform: uppercase;
+  }
+  .card {
+    background: rgba(30, 41, 59, .65);
+    border: 1px solid rgba(148, 163, 184, .15);
+    border-radius: 1rem;
+    padding: 1.25rem 1.5rem;
+    backdrop-filter: blur(8px);
+  }
+  .arrow-right::after {
+    content: "";
+    position: absolute;
+    right: -14px; top: 50%;
+    width: 0; height: 0;
+    border-top: 10px solid transparent;
+    border-bottom: 10px solid transparent;
+    border-left: 14px solid rgba(99, 102, 241, .55);
+    transform: translateY(-50%);
+  }
+  .flow-arrow {
+    flex: 0 0 auto;
+    width: 40px;
+    color: #64748b;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.5rem;
+  }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .grad-text {
+    background: linear-gradient(90deg, #818cf8, #38bdf8, #34d399);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .nav-btn {
+    background: rgba(30, 41, 59, .8);
+    border: 1px solid rgba(148, 163, 184, .25);
+    color: #e2e8f0;
+    padding: .55rem 1.1rem;
+    border-radius: .65rem;
+    font-weight: 500;
+    transition: all .15s ease;
+  }
+  .nav-btn:hover:not(:disabled) {
+    background: rgba(51, 65, 85, .95);
+    border-color: rgba(148, 163, 184, .5);
+  }
+  .nav-btn:disabled { opacity: .35; cursor: not-allowed; }
+  .progress-dot {
+    width: 8px; height: 8px; border-radius: 9999px;
+    background: rgba(148, 163, 184, .3);
+    transition: all .2s ease;
+  }
+  .progress-dot.active {
+    background: #818cf8;
+    width: 24px;
+  }
+  .picker-row {
+    display: grid;
+    grid-template-columns: 90px 1fr 100px;
+    gap: 1rem;
+    align-items: center;
+    padding: .55rem .85rem;
+    background: rgba(15, 23, 42, .5);
+    border: 1px solid rgba(148, 163, 184, .1);
+    border-radius: .5rem;
+    font-family: ui-monospace, monospace;
+    font-size: .85rem;
+  }
+  .warehouse-section {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    width: 64px; height: 64px;
+    border-radius: .75rem;
+    background: rgba(30, 41, 59, .8);
+    border: 2px solid rgba(148, 163, 184, .2);
+    font-weight: 700;
+    font-size: 1.25rem;
+  }
+  .warehouse-section.has-item {
+    background: linear-gradient(135deg, rgba(99,102,241,.3), rgba(56,189,248,.2));
+    border-color: #818cf8;
+  }
+  .warehouse-section.start {
+    background: linear-gradient(135deg, rgba(52,211,153,.4), rgba(16,185,129,.3));
+    border-color: #34d399;
+    box-shadow: 0 0 24px rgba(52,211,153,.4);
+  }
+  .pulse { animation: pulse 2s infinite; }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .55; }
+  }
+  .stack-item {
+    background: rgba(30, 41, 59, .6);
+    border: 1px solid rgba(148, 163, 184, .15);
+    border-radius: .5rem;
+    padding: .5rem .75rem;
+    font-family: ui-monospace, monospace;
+    font-size: .8rem;
+  }
+</style>
+</head>
+<body>
+
+<div id="deck" class="relative h-full w-full"></div>
+
+<!-- Top bar -->
+<div class="absolute top-4 left-6 right-6 flex items-center justify-between z-20 pointer-events-none">
+  <div class="text-xs uppercase tracking-widest text-slate-400">Nightly Order Processing</div>
+  <div id="progress" class="flex items-center gap-2"></div>
+  <div class="text-xs text-slate-400 mono"><span id="cur">1</span> / <span id="tot">1</span></div>
+</div>
+
+<!-- Bottom nav -->
+<div class="absolute bottom-5 left-0 right-0 flex items-center justify-center gap-3 z-20">
+  <button id="prev" class="nav-btn">← Previous</button>
+  <button id="next" class="nav-btn">Next →</button>
+</div>
+
+<script>
+const slides = [
+  // 1. Title
+  `
+  <div class="flex-1 flex flex-col items-center justify-center text-center">
+    <div class="chip bg-indigo-500/15 text-indigo-300 border border-indigo-400/30 mb-6">Operations Overview</div>
+    <h1 class="text-6xl font-bold mb-4 grad-text">How Our Nightly Order System Works</h1>
+    <p class="text-xl text-slate-400 max-w-3xl">A visual walkthrough of how we split, hold, release, and batch every order — automatically, every night.</p>
+    <div class="mt-12 flex gap-8 text-sm text-slate-500">
+      <div>↓ Use arrow keys or buttons to navigate</div>
+    </div>
+  </div>
+  `,
+
+  // 2. Big picture
+  `
+  <h2 class="text-3xl font-bold mb-2">The Big Picture</h2>
+  <p class="text-slate-400 mb-10">Every night, the system runs four steps in order:</p>
+  <div class="flex items-stretch gap-2 flex-1">
+    <div class="card flex-1 flex flex-col items-center justify-center text-center">
+      <div class="text-5xl mb-3">📥</div>
+      <div class="text-lg font-semibold">1. Pull Orders</div>
+      <div class="text-sm text-slate-400 mt-2">Grab every open shipment from Shopify</div>
+    </div>
+    <div class="flow-arrow">→</div>
+    <div class="card flex-1 flex flex-col items-center justify-center text-center">
+      <div class="text-5xl mb-3">✂️</div>
+      <div class="text-lg font-semibold">2. Split & Hold</div>
+      <div class="text-sm text-slate-400 mt-2">Decide what ships now, what waits</div>
+    </div>
+    <div class="flow-arrow">→</div>
+    <div class="card flex-1 flex flex-col items-center justify-center text-center">
+      <div class="text-5xl mb-3">🏷️</div>
+      <div class="text-lg font-semibold">3. Tag & Batch</div>
+      <div class="text-sm text-slate-400 mt-2">Group similar orders into pick batches</div>
+    </div>
+    <div class="flow-arrow">→</div>
+    <div class="card flex-1 flex flex-col items-center justify-center text-center">
+      <div class="text-5xl mb-3">📦</div>
+      <div class="text-lg font-semibold">4. Pick & Ship</div>
+      <div class="text-sm text-slate-400 mt-2">Warehouse follows the labels</div>
+    </div>
+  </div>
+  `,
+
+  // 3. Splitting
+  `
+  <h2 class="text-3xl font-bold mb-2">Step 1 — Splitting an Order</h2>
+  <p class="text-slate-400 mb-8">Some orders need to be broken into multiple shipments. Here's why:</p>
+  <div class="flex gap-8 flex-1 items-center">
+    <div class="card flex-1">
+      <div class="text-sm text-slate-400 uppercase tracking-wide mb-3">Customer order #2275433</div>
+      <div class="space-y-2">
+        <div class="stack-item flex justify-between"><span>📦 Calendar Box Set</span><span class="text-emerald-400">in stock</span></div>
+        <div class="stack-item flex justify-between"><span>🎁 Bracelet</span><span class="text-emerald-400">in stock</span></div>
+        <div class="stack-item flex justify-between"><span>⏳ T-Shirt (preorder 9/1)</span><span class="text-amber-400">preorder</span></div>
+        <div class="stack-item flex justify-between"><span>🪡 Sticker (companion)</span><span class="text-emerald-400">in stock</span></div>
+      </div>
+    </div>
+    <div class="flow-arrow text-2xl">→</div>
+    <div class="flex-1 space-y-3">
+      <div class="card border-l-4 border-emerald-400">
+        <div class="text-xs text-emerald-400 uppercase font-bold">Shipment A — ships now</div>
+        <div class="text-sm mt-1">📦 Box Set <span class="text-slate-500">(box sets ship alone)</span></div>
+      </div>
+      <div class="card border-l-4 border-emerald-400">
+        <div class="text-xs text-emerald-400 uppercase font-bold">Shipment B — ships now</div>
+        <div class="text-sm mt-1">🎁 Bracelet + 🪡 Sticker <span class="text-slate-500">(companion rides along)</span></div>
+      </div>
+      <div class="card border-l-4 border-amber-400">
+        <div class="text-xs text-amber-400 uppercase font-bold">Shipment C — held until 9/1</div>
+        <div class="text-sm mt-1">⏳ T-Shirt <span class="text-slate-500">(preorder split by date)</span></div>
+      </div>
+    </div>
+  </div>
+  `,
+
+  // 4. Holds & releases
+  `
+  <h2 class="text-3xl font-bold mb-2">Step 2 — Holds & Releases</h2>
+  <p class="text-slate-400 mb-8">Held shipments wait in Shopify with a reason and a date. They release automatically — but with rules.</p>
+  <div class="grid grid-cols-2 gap-6 flex-1">
+    <div class="card flex flex-col">
+      <div class="chip bg-amber-500/15 text-amber-300 border border-amber-400/30 self-start mb-3">Preorders</div>
+      <div class="text-lg font-semibold mb-2">Released by ship date</div>
+      <p class="text-sm text-slate-400 mb-4">All orders waiting on the same date release together when that date hits.</p>
+      <div class="space-y-2 mt-auto">
+        <div class="stack-item flex justify-between"><span>9/1 batch</span><span class="text-emerald-400">→ release 9/1</span></div>
+        <div class="stack-item flex justify-between"><span>10/1 batch</span><span class="text-slate-500">→ wait</span></div>
+      </div>
+    </div>
+    <div class="card flex flex-col">
+      <div class="chip bg-rose-500/15 text-rose-300 border border-rose-400/30 self-start mb-3">Backorders</div>
+      <div class="text-lg font-semibold mb-2">Released oldest first, only if covered</div>
+      <p class="text-sm text-slate-400 mb-4">When stock arrives, we release the oldest orders first — and stop the moment the next order needs more than we have.</p>
+      <div class="space-y-2 mt-auto text-sm mono">
+        <div class="stack-item flex justify-between"><span>+50 units arrive</span><span class="text-emerald-400">released ✓</span></div>
+        <div class="stack-item flex justify-between"><span>Order #1 needs 20</span><span class="text-emerald-400">→ ship (30 left)</span></div>
+        <div class="stack-item flex justify-between"><span>Order #2 needs 25</span><span class="text-emerald-400">→ ship (5 left)</span></div>
+        <div class="stack-item flex justify-between"><span>Order #3 needs 10</span><span class="text-rose-400">→ STOP (saves 5)</span></div>
+      </div>
+    </div>
+  </div>
+  `,
+
+  // 5. CF intro
+  `
+  <h2 class="text-3xl font-bold mb-2">Step 3 — Tagging Every Shipment</h2>
+  <p class="text-slate-400 mb-10">After splitting and holding is done, we stamp every "ready to ship" order with two custom fields in Shopify:</p>
+  <div class="grid grid-cols-2 gap-8 flex-1">
+    <div class="card flex flex-col items-center justify-center text-center">
+      <div class="chip bg-indigo-500/20 text-indigo-300 border border-indigo-400/30 mb-4">Custom Field 1</div>
+      <div class="text-2xl font-bold mb-3">Batch Label</div>
+      <div class="mono text-3xl text-indigo-300 mb-4">SEC_A</div>
+      <p class="text-sm text-slate-400">Tells the warehouse which "bucket" this order belongs to.</p>
+    </div>
+    <div class="card flex flex-col items-center justify-center text-center">
+      <div class="chip bg-sky-500/20 text-sky-300 border border-sky-400/30 mb-4">Custom Field 2</div>
+      <div class="text-2xl font-bold mb-3">Sort Number</div>
+      <div class="mono text-3xl text-sky-300 mb-4">0042</div>
+      <p class="text-sm text-slate-400">Tells the picker the order to pick within that bucket.</p>
+    </div>
+  </div>
+  `,
+
+  // 6. Batch label types
+  `
+  <h2 class="text-3xl font-bold mb-2">The Batch Labels</h2>
+  <p class="text-slate-400 mb-8">Each shipment falls into exactly one of these buckets:</p>
+  <div class="grid grid-cols-2 gap-4 flex-1">
+    <div class="card">
+      <div class="mono text-xl text-emerald-300 mb-1">SKU_11BEx2</div>
+      <div class="text-sm font-semibold">Same-Stuff Batch</div>
+      <p class="text-xs text-slate-400 mt-1">Lots of orders with the exact same items. Picker grabs them all at once.</p>
+    </div>
+    <div class="card">
+      <div class="mono text-xl text-fuchsia-300 mb-1">AS05140101</div>
+      <div class="text-sm font-semibold">Auto-Sorter Wave</div>
+      <p class="text-xs text-slate-400 mt-1">Goes through the auto-sorter machine. Date + wave number.</p>
+    </div>
+    <div class="card">
+      <div class="mono text-xl text-indigo-300 mb-1">SEC_A</div>
+      <div class="text-sm font-semibold">Section Pick (Small Package)</div>
+      <p class="text-xs text-slate-400 mt-1">A regular small mailer that starts in Section A of the warehouse.</p>
+    </div>
+    <div class="card">
+      <div class="mono text-xl text-amber-300 mb-1">BOX_SEC_A</div>
+      <div class="text-sm font-semibold">Section Pick (Box)</div>
+      <p class="text-xs text-slate-400 mt-1">Same idea but ships in a box, not a mailer.</p>
+    </div>
+    <div class="card col-span-2">
+      <div class="mono text-xl text-cyan-300 mb-1">INT_SEC_A &nbsp;·&nbsp; INT_BOX_SEC_A</div>
+      <div class="text-sm font-semibold">International Versions</div>
+      <p class="text-xs text-slate-400 mt-1">Same logic, but flagged for international shipping handling.</p>
+    </div>
+  </div>
+  `,
+
+  // 7. Section letter logic
+  `
+  <h2 class="text-3xl font-bold mb-2">How We Pick the Section Letter</h2>
+  <p class="text-slate-400 mb-8">The picker walks the warehouse front to back. So for any order, we pick the <span class="text-emerald-300 font-semibold">earliest section</span> the items live in.</p>
+  <div class="card flex-1 flex flex-col justify-center">
+    <div class="text-sm text-slate-400 uppercase mb-4 text-center">Warehouse map — order has items in 3 sections</div>
+    <div class="flex items-center justify-center gap-3 mb-8">
+      <div class="warehouse-section has-item start">A</div>
+      <div class="warehouse-section">B</div>
+      <div class="warehouse-section has-item">C</div>
+      <div class="warehouse-section">D</div>
+      <div class="warehouse-section has-item">E</div>
+      <div class="warehouse-section">F</div>
+      <div class="warehouse-section">G</div>
+      <div class="warehouse-section">…</div>
+      <div class="warehouse-section">Z</div>
+    </div>
+    <div class="text-center text-lg">
+      Items live in <span class="text-indigo-300 font-bold mono">A, C, E</span>
+      &nbsp;→&nbsp;
+      label becomes <span class="mono text-emerald-300 font-bold text-2xl">SEC_A</span>
+    </div>
+    <div class="text-center text-sm text-slate-500 mt-4">Picker always starts at the earliest letter and walks forward.</div>
+  </div>
+  `,
+
+  // 8. Auto-batching pipeline
+  `
+  <h2 class="text-3xl font-bold mb-2">The Auto-Batching Pipeline</h2>
+  <p class="text-slate-400 mb-8">Each shipment runs through 3 questions, in order:</p>
+  <div class="flex-1 flex flex-col gap-4 justify-center">
+    <div class="card flex items-center gap-6">
+      <div class="text-4xl">①</div>
+      <div class="flex-1">
+        <div class="text-lg font-semibold">Does its "fingerprint" match 25+ other shipments?</div>
+        <div class="text-sm text-slate-400">If yes → <span class="mono text-emerald-300">SKU_…</span> batch. Pick them all in one trip.</div>
+      </div>
+    </div>
+    <div class="card flex items-center gap-6">
+      <div class="text-4xl">②</div>
+      <div class="flex-1">
+        <div class="text-lg font-semibold">Is it auto-sorter eligible?</div>
+        <div class="text-sm text-slate-400">Right package + barcoded + domestic → <span class="mono text-fuchsia-300">AS…</span> wave (max 100 per wave).</div>
+      </div>
+    </div>
+    <div class="card flex items-center gap-6">
+      <div class="text-4xl">③</div>
+      <div class="flex-1">
+        <div class="text-lg font-semibold">Otherwise → Section pick</div>
+        <div class="text-sm text-slate-400">Tagged <span class="mono text-indigo-300">SEC_A</span>, <span class="mono text-amber-300">BOX_SEC_A</span>, etc., based on warehouse location.</div>
+      </div>
+    </div>
+  </div>
+  `,
+
+  // 9. Fingerprint threshold visual
+  `
+  <h2 class="text-3xl font-bold mb-2">"Same-Stuff" Batches in Action</h2>
+  <p class="text-slate-400 mb-8">We count how many shipments share the exact same items. <span class="text-emerald-300">25 or more</span> = a batch.</p>
+  <div class="grid grid-cols-3 gap-4 flex-1">
+    <div class="card flex flex-col">
+      <div class="mono text-sm text-slate-400 mb-2">Pattern: 11BE × 2</div>
+      <div class="text-3xl font-bold text-emerald-300 mb-1">142 orders</div>
+      <div class="chip bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 self-start">→ SKU_11BEx2</div>
+      <div class="text-xs text-slate-500 mt-auto pt-3">Picker grabs 142 identical orders in one cart.</div>
+    </div>
+    <div class="card flex flex-col">
+      <div class="mono text-sm text-slate-400 mb-2">Pattern: 22HP × 1 + STKR × 1</div>
+      <div class="text-3xl font-bold text-emerald-300 mb-1">38 orders</div>
+      <div class="chip bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 self-start">→ SKU_22HP_STKR</div>
+      <div class="text-xs text-slate-500 mt-auto pt-3">Just over the threshold — still gets its own batch.</div>
+    </div>
+    <div class="card flex flex-col opacity-70">
+      <div class="mono text-sm text-slate-400 mb-2">Pattern: 99XYZ × 1</div>
+      <div class="text-3xl font-bold text-slate-400 mb-1">7 orders</div>
+      <div class="chip bg-slate-500/15 text-slate-300 border border-slate-400/30 self-start">→ falls through</div>
+      <div class="text-xs text-slate-500 mt-auto pt-3">Below 25. Goes to auto-sorter or section pick instead.</div>
+    </div>
+  </div>
+  `,
+
+  // 10. AS wave visual
+  `
+  <h2 class="text-3xl font-bold mb-2">Auto-Sorter Waves</h2>
+  <p class="text-slate-400 mb-8">Anything that didn't make a SKU batch but is auto-sorter friendly gets bucketed into waves of <span class="text-fuchsia-300 font-semibold">100 shipments</span> each.</p>
+  <div class="card flex-1 flex flex-col justify-center">
+    <div class="text-center text-sm text-slate-400 uppercase mb-4">Today's auto-sorter waves (May 14)</div>
+    <div class="grid grid-cols-4 gap-3">
+      <div class="card text-center">
+        <div class="mono text-fuchsia-300 font-bold">AS05140101</div>
+        <div class="text-2xl font-bold mt-2">100</div>
+        <div class="text-xs text-slate-500">shipments · #0001–0100</div>
+      </div>
+      <div class="card text-center">
+        <div class="mono text-fuchsia-300 font-bold">AS05140102</div>
+        <div class="text-2xl font-bold mt-2">100</div>
+        <div class="text-xs text-slate-500">shipments · #0001–0100</div>
+      </div>
+      <div class="card text-center">
+        <div class="mono text-fuchsia-300 font-bold">AS05140103</div>
+        <div class="text-2xl font-bold mt-2">100</div>
+        <div class="text-xs text-slate-500">shipments · #0001–0100</div>
+      </div>
+      <div class="card text-center">
+        <div class="mono text-fuchsia-300 font-bold">AS05140104</div>
+        <div class="text-2xl font-bold mt-2">73</div>
+        <div class="text-xs text-slate-500">shipments · #0001–0073</div>
+      </div>
+    </div>
+    <div class="text-center text-sm text-slate-500 mt-6">Each wave gets fed to the auto-sorter machine in order.</div>
+  </div>
+  `,
+
+  // 11. Picker screen
+  `
+  <h2 class="text-3xl font-bold mb-2">What the Picker Sees</h2>
+  <p class="text-slate-400 mb-8">The two custom fields drive a clean, ordered pick list. No guessing.</p>
+  <div class="card flex-1 flex flex-col">
+    <div class="grid grid-cols-3 gap-4 text-xs uppercase text-slate-400 px-3 mb-2">
+      <div>Batch Label</div><div>Order</div><div>Sort #</div>
+    </div>
+    <div class="space-y-1.5 overflow-hidden">
+      <div class="picker-row"><span class="text-indigo-300">SEC_A</span><span>#2275410</span><span class="text-sky-300">0001</span></div>
+      <div class="picker-row"><span class="text-indigo-300">SEC_A</span><span>#2275411</span><span class="text-sky-300">0002</span></div>
+      <div class="picker-row"><span class="text-indigo-300">SEC_A</span><span>#2275418</span><span class="text-sky-300">0003</span></div>
+      <div class="picker-row"><span class="text-indigo-300">SEC_A</span><span>#2275433</span><span class="text-sky-300">0004</span></div>
+      <div class="picker-row"><span class="text-indigo-300">SEC_B</span><span>#2275425</span><span class="text-sky-300">0005</span></div>
+      <div class="picker-row"><span class="text-indigo-300">SEC_B</span><span>#2275441</span><span class="text-sky-300">0006</span></div>
+      <div class="picker-row"><span class="text-amber-300">BOX_SEC_A</span><span>#2275500</span><span class="text-sky-300">0007</span></div>
+      <div class="picker-row"><span class="text-amber-300">BOX_SEC_A</span><span>#2275512</span><span class="text-sky-300">0008</span></div>
+    </div>
+    <div class="text-center text-sm text-slate-500 mt-auto pt-4">Sorted by package size, then section, then SKU — minimum walking, maximum throughput.</div>
+  </div>
+  `,
+
+  // 12. Summary
+  `
+  <div class="flex-1 flex flex-col items-center justify-center text-center">
+    <div class="chip bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 mb-6">The One-Liner</div>
+    <h2 class="text-4xl font-bold max-w-4xl mb-8 leading-tight">
+      Every night, the system <span class="grad-text">splits, holds, releases, fingerprints, and tags</span> every shipment —
+    </h2>
+    <p class="text-xl text-slate-300 max-w-3xl">
+      so the warehouse just follows two numbers in Shopify and ships everything in the smartest possible order.
+    </p>
+    <div class="mt-12 grid grid-cols-3 gap-6 max-w-4xl w-full">
+      <div class="card text-center">
+        <div class="text-3xl mb-2">✂️</div>
+        <div class="font-semibold">Split & Hold</div>
+        <div class="text-xs text-slate-400 mt-1">Box sets, preorders, backorders</div>
+      </div>
+      <div class="card text-center">
+        <div class="text-3xl mb-2">🏷️</div>
+        <div class="font-semibold">Auto-Batch</div>
+        <div class="text-xs text-slate-400 mt-1">SKU · Auto-sorter · Section</div>
+      </div>
+      <div class="card text-center">
+        <div class="text-3xl mb-2">📦</div>
+        <div class="font-semibold">Pick & Ship</div>
+        <div class="text-xs text-slate-400 mt-1">Followed by sort number</div>
+      </div>
+    </div>
+  </div>
+  `,
+];
+
+const deck = document.getElementById('deck');
+const progress = document.getElementById('progress');
+const curEl = document.getElementById('cur');
+const totEl = document.getElementById('tot');
+const prevBtn = document.getElementById('prev');
+const nextBtn = document.getElementById('next');
+
+slides.forEach((html, i) => {
+  const div = document.createElement('div');
+  div.className = 'slide';
+  div.innerHTML = html;
+  deck.appendChild(div);
+
+  const dot = document.createElement('div');
+  dot.className = 'progress-dot';
+  progress.appendChild(dot);
+});
+
+let idx = 0;
+totEl.textContent = slides.length;
+
+function render() {
+  document.querySelectorAll('.slide').forEach((s, i) => s.classList.toggle('active', i === idx));
+  document.querySelectorAll('.progress-dot').forEach((d, i) => d.classList.toggle('active', i === idx));
+  curEl.textContent = idx + 1;
+  prevBtn.disabled = idx === 0;
+  nextBtn.disabled = idx === slides.length - 1;
+}
+
+prevBtn.addEventListener('click', () => { if (idx > 0) { idx--; render(); } });
+nextBtn.addEventListener('click', () => { if (idx < slides.length - 1) { idx++; render(); } });
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+    if (idx < slides.length - 1) { idx++; render(); }
+  } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+    if (idx > 0) { idx--; render(); }
+  } else if (e.key === 'Home') { idx = 0; render(); }
+  else if (e.key === 'End') { idx = slides.length - 1; render(); }
+});
+
+render();
+</script>
+</body>
+</html>
